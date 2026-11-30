@@ -1,0 +1,37 @@
+[project]
+name = "indicadores-br"
+version = "0.1.0"
+description = "Pipeline de dados (medalhão) com indicadores econômicos brasileiros do Banco Central"
+requires-python = ">=3.12"
+dependencies = [
+    "requests>=2.32",
+    "psycopg[binary]>=3.2",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "integration: precisa do Postgres rodando (docker compose up -d db)",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
