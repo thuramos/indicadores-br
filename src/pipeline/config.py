@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 
 from dotenv import load_dotenv
 
@@ -15,13 +16,16 @@ class Serie:
     nome: str
     unidade: str
     periodicidade: str  # "diaria" | "mensal"
+    # Faixa plausível (inclusiva) usada pela checagem de qualidade. Folgada de propósito:
+    # o objetivo é pegar dado absurdo (ex.: dólar 4200 por vírgula errada), não prever o futuro.
+    faixa: tuple[Decimal, Decimal]
 
 
 # Catálogo das séries do SGS. Para adicionar uma série, basta incluir aqui.
 SERIES: tuple[Serie, ...] = (
-    Serie(432, "Meta Selic", "% a.a.", "diaria"),
-    Serie(433, "IPCA - variação mensal", "% a.m.", "mensal"),
-    Serie(1, "Dólar americano (venda)", "R$/US$", "diaria"),
+    Serie(432, "Meta Selic", "% a.a.", "diaria", (Decimal("0"), Decimal("40"))),
+    Serie(433, "IPCA - variação mensal", "% a.m.", "mensal", (Decimal("-3"), Decimal("5"))),
+    Serie(1, "Dólar americano (venda)", "R$/US$", "diaria", (Decimal("1"), Decimal("15"))),
 )
 
 
