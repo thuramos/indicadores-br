@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 import requests
 
-from pipeline.sgs_client import buscar_janela, gerar_janelas
+from pipeline.sgs_client import (
+    RespostaNaoModificada,
+    buscar_janela,
+    buscar_periodo,
+    gerar_janelas,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -142,3 +147,67 @@ def test_outros_erros_http_estouram(status: int) -> None:
 
     with pytest.raises(requests.HTTPError):
         buscar_janela(sessao, 1, date(2000, 1, 1), date(2024, 1, 1))  # type: ignore[arg-type]
+
+
+def test_304_vazio_levanta_erro_especifico_e_nao_json_decode_error() -> None:
+    sessao = FakeSession(FakeResponse(304, b""))
+
+    with pytest.raises(RespostaNaoModificada):
+        buscar_janela(sessao, 1, date(2026, 9, 1), date(2026, 11, 30))  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- buscar_periodo
+
+
+class FakeSessionPorPeriodo:
+    """Devolve 304 para os períodos em `bloqueados` e 200 (um registro) para os demais."""
+
+    def __init__(self, bloqueados: set[tuple[str, str]]) -> None:
+        self.bloqueados = bloqueados
+        self.pedidos: list[tuple[str, str]] = []
+
+    def get(self, url: str, params: dict, timeout: float | None = None) -> FakeResponse:
+        periodo = (params["dataInicial"], params["dataFinal"])
+        self.pedidos.append(periodo)
+        if periodo in self.bloqueados:
+            return FakeResponse(304, b"")
+        return FakeResponse(200, json.dumps([{"data": periodo[0], "valor": "1.0"}]).encode())
+
+
+def test_buscar_periodo_sem_304_faz_uma_chamada() -> None:
+    sessao = FakeSessionPorPeriodo(bloqueados=set())
+
+    respostas = buscar_periodo(sessao, 1, date(2026, 9, 1), date(2026, 11, 30))  # type: ignore[arg-type]
+
+    assert len(respostas) == 1
+    assert len(sessao.pedidos) == 1
+
+
+def test_buscar_periodo_divide_ao_meio_quando_recebe_304() -> None:
+    sessao = FakeSessionPorPeriodo(bloqueados={("01/09/2026", "30/11/2026")})
+
+    respostas = buscar_periodo(sessao, 1, date(2026, 9, 1), date(2026, 11, 30))  # type: ignore[arg-type]
+
+    periodos = [(r.data_inicial, r.data_final) for r in respostas]
+    # As metades cobrem exatamente o período original: sem buraco, sem sobreposição.
+    assert periodos == [
+        (date(2026, 9, 1), date(2026, 10, 16)),
+        (date(2026, 10, 17), date(2026, 11, 30)),
+    ]
+
+
+def test_buscar_periodo_desiste_apos_o_limite_de_divisoes() -> None:
+    class SempreBloqueada(FakeSessionPorPeriodo):
+        def get(self, url: str, params: dict, timeout: float | None = None) -> FakeResponse:
+            self.pedidos.append((params["dataInicial"], params["dataFinal"]))
+            return FakeResponse(304, b"")
+
+    sessao = SempreBloqueada(bloqueados=set())
+
+    with pytest.raises(RespostaNaoModificada):
+        buscar_periodo(  # type: ignore[arg-type]
+            sessao, 1, date(2026, 1, 1), date(2026, 12, 31), divisoes_restantes=2
+        )
+    # Fail fast: a primeira metade que esgota as divisões já levanta o erro,
+    # sem tentar as outras. Uma chamada por nível: original + 2 divisões = 3.
+    assert len(sessao.pedidos) == 3

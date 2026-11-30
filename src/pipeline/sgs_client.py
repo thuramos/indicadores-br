@@ -6,6 +6,10 @@ Comportamento REAL da API (testado em 30/11/2026):
   - 200 -> [{"data": "01/01/2024", "valor": "0.42"}, ...]   (valor é STRING)
   - 404 -> {"erro": {..., "detail": "...Value(s) not found"}}  = janela sem dados (não é falha!)
   - 406 -> janela maior que 10 anos numa série diária (é bug nosso, deve estourar)
+  - 304 -> corpo VAZIO, mesmo sem requisição condicional. Bug do servidor, preso a
+           certos intervalos de datas (ex.: série 1, 01/09/2026 a 30/11/2026). Persiste
+           com cache-buster e Cache-Control: no-cache; mudando o intervalo, some.
+           Contorno: buscar_periodo divide a janela ao meio e tenta de novo.
 """
 
 from __future__ import annotations
@@ -24,6 +28,11 @@ logger = logging.getLogger(__name__)
 URL_BASE = "https://api.bcb.gov.br/dados/serie/bcdata.sgs.{codigo}/dados"
 MAX_ANOS_POR_JANELA = 10
 TIMEOUT_SEGUNDOS = 30
+MAX_DIVISOES_304 = 4  # até 2^4 = 16 pedaços antes de desistir
+
+
+class RespostaNaoModificada(Exception):
+    """A API devolveu 304 com corpo vazio (bug do servidor; ver docstring do módulo)."""
 
 
 @dataclass(frozen=True)
@@ -111,10 +120,16 @@ def buscar_janela(sessao: requests.Session, codigo: int, inicio: date, fim: date
     # requests monta a query string (?formato=json&...) e faz o escape por nós.
     resposta = sessao.get(url, params=params, timeout=TIMEOUT_SEGUNDOS)
 
+    # Regra explícita: só 200 é sucesso. NÃO confie só em raise_for_status(): ele
+    # ignora tudo abaixo de 400, e foi assim que um 304 vazio virou JSONDecodeError.
     if resposta.status_code == 404:
         registros: list[dict[str, str]] = []  # janela sem dados: resultado válido, não falha
+    elif resposta.status_code == 304:
+        raise RespostaNaoModificada(f"SGS {codigo} | {inicio} a {fim} | HTTP 304 sem corpo")
     else:
         resposta.raise_for_status()  # 406, 500... viram exceção e param o pipeline
+        if resposta.status_code != 200:
+            raise requests.HTTPError(f"Status inesperado {resposta.status_code} da série {codigo}")
         registros = resposta.json()
         if not isinstance(registros, list):
             raise ValueError(f"Resposta inesperada da série {codigo}: esperava lista JSON")
@@ -132,3 +147,32 @@ def buscar_janela(sessao: requests.Session, codigo: int, inicio: date, fim: date
         corpo=resposta.content,
         registros=registros,
     )
+
+
+def buscar_periodo(
+    sessao: requests.Session,
+    codigo: int,
+    inicio: date,
+    fim: date,
+    divisoes_restantes: int = MAX_DIVISOES_304,
+) -> list[RespostaSGS]:
+    """Busca [inicio, fim]; se a API devolver 304 vazio, divide ao meio e tenta as metades.
+
+    As metades cobrem EXATAMENTE o mesmo período (sem buraco, sem sobreposição),
+    então nenhum dia se perde. Recursivo: uma metade com 304 é dividida de novo,
+    até `divisoes_restantes` chegar a zero (aí o erro sobe e a task do Prefect falha).
+    """
+    try:
+        return [buscar_janela(sessao, codigo, inicio, fim)]
+    except RespostaNaoModificada:
+        if divisoes_restantes == 0 or inicio == fim:
+            raise
+        meio = inicio + (fim - inicio) // 2
+        logger.warning(
+            "SGS %d | %s a %s | HTTP 304 vazio (bug da API); dividindo em %s|%s",
+            codigo, inicio, fim, meio, meio + timedelta(days=1),
+        )
+        return [
+            *buscar_periodo(sessao, codigo, inicio, meio, divisoes_restantes - 1),
+            *buscar_periodo(sessao, codigo, meio + timedelta(days=1), fim, divisoes_restantes - 1),
+        ]
