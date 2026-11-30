@@ -1,4 +1,4 @@
-"""Ingestão manual de todas as séries no bronze.
+"""Execução manual do pipeline completo: API -> bronze -> silver -> gold.
 
 Uso:  python -m pipeline
 
@@ -13,11 +13,11 @@ import sys
 from datetime import date
 from uuid import uuid4
 
-from pipeline.bronze import gravar_bronze
-from pipeline.config import SERIES, carregar_settings
+from pipeline.config import carregar_settings
 from pipeline.db import aplicar_migrations, conectar
+from pipeline.etapas import etapa_bronze, etapa_gold, etapa_silver
 from pipeline.log import configurar_logging
-from pipeline.sgs_client import buscar_janela, criar_sessao, gerar_janelas
+from pipeline.sgs_client import criar_sessao
 
 logger = logging.getLogger("pipeline")
 
@@ -26,22 +26,19 @@ def main() -> int:
     settings = carregar_settings()
     configurar_logging(settings.log_level)
     run_id = uuid4()
-    logger.info("Ingestão bronze iniciada | run_id=%s", run_id)
+    hoje = date.today()  # uma data só para a rodada inteira (evita virar o dia no meio)
+    logger.info("Pipeline iniciado | run_id=%s", run_id)
 
-    sessao = criar_sessao()
-    total_novas = 0
     with conectar(settings) as conn:
         aplicar_migrations(conn)
-        for serie in SERIES:
-            novas = 0
-            for inicio, fim in gerar_janelas(settings.data_inicio, date.today()):
-                resposta = buscar_janela(sessao, serie.codigo, inicio, fim)
-                novas += gravar_bronze(conn, resposta, run_id)
-            conn.commit()  # uma transação por série: falha numa não perde as outras
-            logger.info("Série %d (%s): %d linhas novas no bronze", serie.codigo, serie.nome, novas)
-            total_novas += novas
+        novas_bronze = etapa_bronze(conn, criar_sessao(), settings, run_id, hoje)
+        alteradas_silver = etapa_silver(conn, hoje)
+        alteracoes_gold = etapa_gold(conn)
 
-    logger.info("Ingestão concluída | run_id=%s | linhas novas=%d", run_id, total_novas)
+    logger.info(
+        "Pipeline concluído | run_id=%s | bronze novas=%d | silver alteradas=%d | gold=%s",
+        run_id, novas_bronze, alteradas_silver, alteracoes_gold,
+    )
     return 0
 
 
