@@ -11,6 +11,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dashboard = [
+    "streamlit>=1.40",
+    "pandas>=2.2",
+    "altair>=5.4",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
@@ -25,7 +30,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "dashboard"]
 markers = [
     "integration: precisa do Postgres rodando (docker compose up -d db)",
 ]
