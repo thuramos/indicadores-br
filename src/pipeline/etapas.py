@@ -1,6 +1,7 @@
-"""As três etapas do pipeline. Cada uma cuida da própria transação (commit).
+"""As etapas do pipeline. Cada uma cuida da própria transação (commit).
 
-Na Fase 3 cada função vira uma task do Prefect, sem mudar a lógica.
+Não sabem nada de Prefect: o flows.py só as embrulha em tasks. Assim a lógica
+continua testável e executável sem orquestrador.
 """
 
 from __future__ import annotations
@@ -13,29 +14,34 @@ import psycopg
 import requests
 
 from pipeline.bronze import gravar_bronze
-from pipeline.config import SERIES, Settings
+from pipeline.config import SERIES, Serie
 from pipeline.gold import construir_gold
 from pipeline.qualidade import exigir_qualidade
-from pipeline.sgs_client import buscar_janela, gerar_janelas
+from pipeline.sgs_client import buscar_periodo, gerar_janelas
 from pipeline.silver import consolidar, gravar_silver, ler_bronze
 
 logger = logging.getLogger(__name__)
 
 
-def etapa_bronze(
-    conn: psycopg.Connection, sessao: requests.Session, settings: Settings, run_id: UUID, hoje: date
+def etapa_bronze_serie(
+    conn: psycopg.Connection,
+    sessao: requests.Session,
+    serie: Serie,
+    inicio: date,
+    fim: date,
+    run_id: UUID,
 ) -> int:
-    """API -> bronze. Um commit por série: falha numa não perde as outras."""
-    total = 0
-    for serie in SERIES:
-        novas = 0
-        for inicio, fim in gerar_janelas(settings.data_inicio, hoje):
-            resposta = buscar_janela(sessao, serie.codigo, inicio, fim)
+    """API -> bronze para UMA série no período [inicio, fim]. Um commit no final."""
+    novas = 0
+    for ini, f in gerar_janelas(inicio, fim):
+        for resposta in buscar_periodo(sessao, serie.codigo, ini, f):
             novas += gravar_bronze(conn, resposta, run_id)
-        conn.commit()
-        logger.info("Bronze | série %d (%s): %d linhas novas", serie.codigo, serie.nome, novas)
-        total += novas
-    return total
+    conn.commit()
+    logger.info(
+        "Bronze | série %d (%s) | %s a %s | %d linhas novas",
+        serie.codigo, serie.nome, inicio, fim, novas,
+    )
+    return novas
 
 
 def etapa_silver(conn: psycopg.Connection, hoje: date) -> int:

@@ -1,44 +1,36 @@
-"""Execução manual do pipeline completo: API -> bronze -> silver -> gold.
+"""Ponto de entrada do pipeline.
 
-Uso:  python -m pipeline
-
-Na Fase 3 isto vira um flow do Prefect com carga incremental; por enquanto
-busca o histórico inteiro desde DATA_INICIO.
+    python -m pipeline              # roda UMA vez, incremental
+    python -m pipeline --completa   # roda uma vez buscando o histórico inteiro (backfill)
+    python -m pipeline --servir     # fica no ar e roda todo dia no horário agendado
 """
 
 from __future__ import annotations
 
-import logging
+import argparse
 import sys
-from datetime import date
-from uuid import uuid4
 
-from pipeline.config import carregar_settings
-from pipeline.db import aplicar_migrations, conectar
-from pipeline.etapas import etapa_bronze, etapa_gold, etapa_silver
-from pipeline.log import configurar_logging
-from pipeline.sgs_client import criar_sessao
+from prefect.schedules import Cron
 
-logger = logging.getLogger("pipeline")
+from pipeline.flows import pipeline_indicadores
+
+# Todo dia às 20h de Brasília: depois da PTAX do dia (dólar) ser publicada.
+AGENDA = Cron("0 20 * * *", timezone="America/Sao_Paulo")
 
 
-def main() -> int:
-    settings = carregar_settings()
-    configurar_logging(settings.log_level)
-    run_id = uuid4()
-    hoje = date.today()  # uma data só para a rodada inteira (evita virar o dia no meio)
-    logger.info("Pipeline iniciado | run_id=%s", run_id)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m pipeline", description=__doc__)
+    modo = parser.add_mutually_exclusive_group()
+    modo.add_argument("--completa", action="store_true", help="carga completa (backfill)")
+    modo.add_argument("--servir", action="store_true", help="agendar execução diária")
+    args = parser.parse_args(argv)
 
-    with conectar(settings) as conn:
-        aplicar_migrations(conn)
-        novas_bronze = etapa_bronze(conn, criar_sessao(), settings, run_id, hoje)
-        alteradas_silver = etapa_silver(conn, hoje)
-        alteracoes_gold = etapa_gold(conn)
-
-    logger.info(
-        "Pipeline concluído | run_id=%s | bronze novas=%d | silver alteradas=%d | gold=%s",
-        run_id, novas_bronze, alteradas_silver, alteracoes_gold,
-    )
+    if args.servir:
+        # serve() registra o deployment no servidor Prefect e fica escutando:
+        # na hora agendada, executa o flow neste mesmo processo.
+        pipeline_indicadores.serve(name="diario", schedules=[AGENDA])
+    else:
+        pipeline_indicadores(carga_completa=args.completa)
     return 0
 
 
