@@ -1,26 +1,23 @@
 # indicadores-br
 
-Pipeline de dados ponta a ponta com indicadores econômicos brasileiros do Banco Central:
-**Selic, IPCA e dólar**, de 2010 até hoje, em arquitetura medalhão (bronze → silver → gold)
-no Postgres, orquestrado pelo Prefect com carga incremental diária, checagens de qualidade
-e um dashboard em Streamlit. Tudo sobe com um único `docker compose up`.
+Pipeline de dados com Selic, IPCA e dólar, puxados da API do Banco Central desde 2010.
+Os dados passam por bronze, silver e gold no Postgres, o Prefect roda a carga incremental
+todo dia às 20h e um dashboard em Streamlit mostra o resultado.
 
-## O problema
+Para subir tudo: `docker compose up -d --build`.
 
-Os dados do Banco Central são públicos, mas pouco práticos para análise:
+## Problema
 
-- cada série vem numa periodicidade (Selic e dólar diárias, IPCA mensal) e com datas em texto
-  (`dd/mm/aaaa`);
-- a API limita cada consulta a 10 anos e às vezes devolve respostas inválidas;
-- perguntas simples exigem cálculo: o IPCA "dos últimos 12 meses" é um **produto composto**
-  de 12 taxas, não uma soma.
+Os dados do BCB são públicos, mas não dá para usar direto. Selic e dólar são diários, o IPCA
+é mensal, as datas vêm como texto (`dd/mm/aaaa`) e a API só aceita consultas de até 10 anos.
+Além disso, o IPCA "acumulado em 12 meses" que aparece no jornal não vem pronto: é preciso
+compor as 12 taxas mensais.
 
-O projeto transforma isso numa base confiável, atualizada sozinha todo dia, e responde
-três perguntas:
+Quis montar uma base que se atualizasse sozinha e respondesse três perguntas:
 
 1. Quando a inflação disparou, quanto e com que rapidez a Selic subiu?
-2. Em quais períodos o juro real (Selic descontada a inflação) ficou negativo?
-3. A Selic e o dólar andam juntos?
+2. Em quais períodos o juro real ficou negativo?
+3. Selic e dólar andam juntos?
 
 ## Arquitetura
 
@@ -28,209 +25,159 @@ três perguntas:
 flowchart LR
     API["API SGS / BCB<br/>Selic 432 · IPCA 433 · Dólar 1"]
 
-    subgraph Prefect["Prefect · agenda diária 20h (Brasília)"]
+    subgraph Prefect["Prefect · todo dia às 20h"]
         direction LR
-        ING["Ingestão<br/>1 task por série, em paralelo<br/>janelas ≤ 10 anos · retries"]
-        QA{"Portão de<br/>qualidade"}
+        ING["Ingestão<br/>uma task por série"]
+        QA{"Checagens de<br/>qualidade"}
         TRF["Transformação"]
     end
 
     subgraph PG["Postgres"]
         direction LR
-        B[("bronze.sgs_raw<br/>JSON bruto, append-only")]
-        S[("silver.indicador_valor<br/>tipado e deduplicado")]
-        G[("gold · esquema estrela<br/>dim_indicador · dim_tempo<br/>fato_indicador")]
-        V["gold.vw_indicadores_mensais<br/>IPCA 12m · juro real · dólar médio"]
+        B[("bronze.sgs_raw<br/>JSON bruto")]
+        S[("silver.indicador_valor")]
+        G[("gold<br/>fato + dimensões")]
+        V["vw_indicadores_mensais"]
     end
 
     DASH["Dashboard Streamlit"]
 
     API --> ING --> B --> QA
-    QA -- "passou" --> S --> TRF --> G --> V --> DASH
-    QA -. "falhou: para tudo,<br/>silver não é tocada" .-> X["ErroQualidade"]
+    QA -- "ok" --> S --> TRF --> G --> V --> DASH
+    QA -. "falhou" .-> X["pipeline para"]
 ```
 
-| Camada | O que guarda | Regra principal |
-|---|---|---|
-| **Bronze** | a resposta da API exatamente como veio (JSONB) + metadados da execução | só insere; o hash SHA-256 do conteúdo impede duplicar a mesma resposta |
-| **Silver** | uma linha por (série, data), com data e valor tipados (`NUMERIC`) | se uma data aparece em várias cargas, vence a mais recente |
-| **Gold** | esquema estrela: `fato_indicador` + `dim_indicador` + `dim_tempo` | granularidade: um valor por indicador por dia, com chaves substitutas |
-| **View** | `vw_indicadores_mensais`: uma linha por mês, pronta para consumo | regras de negócio (IPCA 12m, juro real) num lugar só |
-
-### Estrutura do repositório
+- **bronze**: a resposta da API como veio, em JSONB. Só recebe inserts; um hash do conteúdo
+  impede gravar a mesma resposta duas vezes.
+- **silver**: uma linha por série e data, com data e valor tipados. Quando uma data aparece em
+  mais de uma carga, fica o valor mais recente.
+- **gold**: esquema estrela com `fato_indicador`, `dim_indicador` e `dim_tempo`.
+- **vw_indicadores_mensais**: view mensal com IPCA 12 meses, juro real e dólar médio. É ela
+  que o dashboard lê.
 
 ```
-src/pipeline/
-  sgs_client.py    cliente da API: janelas de 10 anos, 404/304, divisão de janela
-  bronze.py        grava a resposta bruta (idempotente por hash)
-  silver.py        parse + consolidação (funções puras) e UPSERT
-  qualidade.py     checagens: datas futuras, duplicatas, faixas, séries vazias
-  gold.py          dimensões e fato do esquema estrela
-  incremental.py   watermark por série + lookback
-  etapas.py        cada etapa do pipeline, com sua transação
-  flows.py         flow e tasks do Prefect
-  __main__.py      CLI: rodar uma vez, carga completa ou servir com agenda
-sql/               migrations numeradas (schemas, bronze, silver, gold, views)
-dashboard/
-  analises.py      cálculos do dashboard (funções puras, testadas)
-  app.py           só a interface
-tests/             86 testes (unitários + integração com Postgres)
+src/pipeline/   código do pipeline (cliente da API, camadas, qualidade, flow do Prefect)
+sql/            migrations numeradas
+dashboard/      analises.py (cálculos, testados) e app.py (interface)
+tests/          testes unitários e de integração
 ```
 
 ## Como rodar
 
-**Pré-requisito:** Docker com Docker Compose.
+Precisa só de Docker.
 
 ```bash
-cp .env.example .env        # no Windows: copy .env.example .env
-# edite o .env e troque DB_PASSWORD
-
+cp .env.example .env    # no Windows: copy .env.example .env
+# troque o DB_PASSWORD no .env
 docker compose up -d --build
 ```
 
-Na primeira subida, o pipeline faz a carga completa e depois fica aguardando a agenda
-diária. Enquanto a carga não termina, o dashboard avisa que ainda não há dados.
+Na primeira subida o pipeline faz a carga completa e depois fica esperando o horário agendado.
 
-| Serviço | Endereço |
-|---|---|
-| Dashboard | http://localhost:8501 |
-| Prefect UI (execuções e agenda) | http://localhost:4200 |
-| Postgres (DBeaver, psql) | `localhost:5434` |
+- Dashboard: http://localhost:8501
+- Prefect: http://localhost:4200
+- Postgres: `localhost:5434`
 
-Se alguma porta já estiver em uso, mude `DASHBOARD_PORT`, `PREFECT_PORT` ou `DB_PORT` no `.env`.
+Se alguma dessas portas já estiver em uso, dá para trocar no `.env` (`DASHBOARD_PORT`,
+`PREFECT_PORT`, `DB_PORT`).
 
-Comandos úteis:
+Para rodar o pipeline na hora, sem esperar a agenda:
 
 ```bash
-docker compose logs -f pipeline                              # acompanhar o pipeline
-docker compose exec pipeline python -m pipeline              # rodar agora (incremental)
-docker compose exec pipeline python -m pipeline --completa   # recarregar desde DATA_INICIO
-docker compose down -v                                       # derrubar e apagar os dados
+docker compose exec pipeline python -m pipeline              # incremental
+docker compose exec pipeline python -m pipeline --completa   # desde DATA_INICIO
 ```
 
-### Desenvolvimento local e testes
-
-Requer Python 3.12 ou mais recente.
+### Sem Docker (desenvolvimento)
 
 ```bash
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m venv .venv
+.venv\Scripts\activate          # Linux/Mac: source .venv/bin/activate
 pip install -e ".[dashboard,dev]"
 
-docker compose up -d db          # só o banco
-python -m pipeline               # roda o pipeline uma vez
-streamlit run dashboard/app.py   # dashboard local
-
-pytest                           # 86 testes
-ruff check .
+docker compose up -d db         # o banco continua no Docker
+python -m pipeline
+streamlit run dashboard/app.py
+pytest
 ```
 
-Os testes de integração usam o Postgres do compose. Cada teste roda dentro de uma transação
-desfeita no final, sem deixar sujeira no banco. Se o banco estiver desligado, esses testes são
-pulados e os unitários rodam normalmente.
+Os testes de integração usam o Postgres do compose e desfazem tudo o que gravam no final. Se o
+banco não estiver de pé, eles são pulados.
 
 ## Decisões de design
 
-**Bronze guarda o JSON bruto, append-only.** Se uma regra de transformação estiver errada,
-dá para reprocessar a silver sem chamar a API de novo, e fica registrado o que a fonte disse
-e quando. A restrição `UNIQUE` no hash do conteúdo, com `ON CONFLICT DO NOTHING`, torna a
-ingestão idempotente: rodar duas vezes não duplica nada.
-*Descartado:* gravar direto em tabela tipada, que perde o histórico e a capacidade de reprocessar.
+**Guardar o JSON bruto na bronze.** Se eu errar uma regra de transformação, reprocesso a partir
+da bronze sem chamar a API de novo. Gravar direto numa tabela tipada seria mais simples, mas
+perderia essa possibilidade.
 
-**Idempotência testada explicitamente em todas as camadas.** A silver e o gold usam UPSERT com
-`WHERE ... IS DISTINCT FROM`, então uma reexecução sem dados novos altera **0 linhas**, e não
-apenas "reescreve igual". Há testes que rodam cada etapa duas vezes e verificam isso.
+**Idempotência.** Rodar o pipeline duas vezes não pode duplicar nem reescrever nada. Na bronze,
+isso vem da constraint `UNIQUE` no hash com `ON CONFLICT DO NOTHING`. Na silver e no gold, o
+UPSERT só atualiza quando o valor mudou (`WHERE ... IS DISTINCT FROM`). Há testes que rodam cada
+etapa duas vezes e esperam 0 linhas alteradas na segunda.
 
-**`NUMERIC`/`Decimal` em vez de `float`.** São taxas de juros e de inflação. `float` introduz
-erros de arredondamento (`0.1 + 0.2 != 0.3`) que se acumulam em cálculos compostos.
+**`NUMERIC` em vez de `float`.** São taxas que entram em contas compostas, e erro de
+arredondamento de ponto flutuante se acumula.
 
-**Portão de qualidade antes de gravar a silver.** As checagens rodam sobre os registros já
-consolidados: datas futuras, duplicatas, valores fora da faixa plausível de cada série e séries
-vazias. Se algo falha, o pipeline para com `ErroQualidade` e a silver fica intacta.
-*Descartado:* checar depois de gravar, quando o dado ruim já teria chegado ao dashboard.
+**Checar qualidade antes de gravar a silver.** Verifico datas no futuro, datas duplicadas,
+valores fora de uma faixa plausível para cada série e séries vazias. Se algo falha, o pipeline
+para e a silver não é alterada. Checar depois de gravar significaria que o dado ruim já poderia
+ter chegado ao dashboard.
 
-**Carga incremental com watermark e lookback.** Cada série começa na sua última data na silver
-menos 90 dias. O lookback captura revisões que o BCB faz em valores recentes. A idempotência
-garante que reler dados já carregados não causa efeito.
-*Descartado:* buscar só "de ontem para cá", que perderia revisões, e buscar tudo sempre, que
-seria lento e desnecessário.
+**Carga incremental com 90 dias de margem.** Cada série recomeça da última data que já está na
+silver, menos 90 dias, porque o BCB às vezes revisa valores recentes. Como tudo é idempotente,
+reler esses dias não tem efeito colateral.
 
-**Esquema estrela no gold.** Uma tabela fato, magra, com dimensões descritivas. A `dim_tempo`
-(ano, trimestre, mês, dia da semana em português) evita repetir lógica de datas em cada consulta.
+**Regras de negócio numa view.** O IPCA 12 meses e o juro real ficam em SQL, não no dashboard,
+para qualquer consumidor ver o mesmo número. Duas coisas que precisei acertar:
+- o acumulado é `exp(sum(ln(1 + x)))`, porque o SQL não tem uma função de produto;
+- a janela é `RANGE INTERVAL '11 months'` e não `ROWS 11`. Se faltar um mês, `ROWS` pegaria o
+  mês errado sem avisar. Com `RANGE`, o valor fica nulo.
 
-**Regras de negócio numa view SQL, e não no dashboard.** O IPCA 12 meses e o juro real ficam
-em `gold.vw_indicadores_mensais`. Qualquer consumidor lê o mesmo número, e a regra tem teste
-próprio. Dois detalhes importantes:
-- o acumulado é composto via `exp(sum(ln(1 + x)))`, porque SQL não tem um "produto" agregado;
-- a janela usa `RANGE INTERVAL '11 months'` e não `ROWS 11`. Se faltar um mês, "as 11 linhas
-  anteriores" pegariam o mês errado. Com mês faltando, o valor fica nulo em vez de errado.
+**Prefect em vez de Airflow ou cron.** Para três séries diárias, o Airflow seria infraestrutura
+demais. O cron não teria retry, histórico nem interface. No Prefect cada série é uma task com 2
+retries, as três rodam em paralelo, e o id da execução fica gravado na bronze.
 
-**Prefect.** Uma task por série, em paralelo, com retries. A transformação só roda depois
-que todas as séries chegam. O `flow_run.id` do Prefect vira o `run_id` gravado na bronze,
-o que permite rastrear qual execução trouxe cada dado.
-*Descartado:* Airflow, que traz mais infraestrutura (scheduler, workers, metadados) do que
-três séries diárias justificam, e cron puro, que não oferece retries, histórico nem UI.
-
-**Uma imagem Docker para pipeline e dashboard.** O compose só muda o comando. As dependências
-são instaladas antes de copiar o código, então alterar uma linha de Python não reinstala
-Prefect e Streamlit. Os serviços sobem em ordem via `healthcheck` + `depends_on`, e o
-container não roda como root.
+**Uma imagem Docker para pipeline e dashboard.** Muda só o comando de cada serviço. As
+dependências são instaladas antes de copiar o código, então mudar o código não reinstala tudo
+no build.
 
 ## Resultados
 
-Carga de 2010-01-01 a 2026-11-30:
+Dados de 2010-01-01 a 2026-11-30: 6.178 registros de Selic, 4.246 de dólar (só dias úteis)
+e 202 de IPCA (jan/2010 a out/2026).
 
-| Série | Registros na silver | Período |
-|---|---|---|
-| Selic meta (432) | 6.178 | 2010-01-01 → 2026-11-30 |
-| Dólar PTAX venda (1) | 4.246 | 2010-01-04 → 2026-11-30 (dias úteis) |
-| IPCA mensal (433) | 202 | jan/2010 → out/2026 |
+1. O IPCA 12 meses chegou a 12,13% em abril de 2022, com a Selic em 11,75%. Quatro meses
+   depois a Selic estava em 13,75% e ficou nesse nível pelo resto do ano seguinte.
+2. O juro real ficou negativo em 20 meses: de julho de 2020 a janeiro de 2022, e de novo em
+   abril de 2022. Em outubro de 2026 estava em 8,72%.
+3. A correlação entre Selic e dólar deu 0,02, ou seja, nenhuma relação linear entre os níveis.
+   No gráfico dá para ver que o dólar mudou de patamar ao longo dos anos por outros motivos.
+   Isso não quer dizer que o juro não afeta o câmbio; para testar isso eu teria que olhar
+   variações, defasagens e outros fatores.
 
-Respostas às três perguntas, calculadas a partir dos dados:
-
-1. **Inflação × Selic.** O IPCA 12 meses chegou ao pico de **12,13% em abr/2022**, com a Selic
-   a 11,75%. Em 4 meses ela subiu para **13,75% (ago/2022)** e ficou nesse patamar até o fim da
-   janela de 12 meses analisada.
-2. **Juro real negativo.** Foram **20 meses** com juro real abaixo de zero: de jul/2020 a jan/2022,
-   e de novo em abr/2022. Em out/2026 o juro real ex-post está em **8,72%** (Selic 13,75%,
-   IPCA 12m 4,63%).
-3. **Selic × dólar.** A correlação é **0,02, praticamente nula**. O gráfico, colorido por ano,
-   mostra o motivo: o dólar mudou de patamar ao longo do tempo por fatores que dominam a relação
-   com o nível do juro. Correlação zero entre níveis não prova que o juro não afeta o câmbio. Uma
-   análise causal exigiria variações, defasagens e controles, o que está fora do escopo de um
-   dashboard exploratório.
-
-**Idempotência comprovada:** depois da carga completa, uma execução disparada pelo Prefect
-alterou **0 linhas** na silver e **0 linhas** no gold.
+Depois da carga completa, rodei o pipeline de novo pelo Prefect: 0 linhas alteradas na silver
+e no gold.
 
 ## Aprendizados
 
-- **A API mente às vezes.** Para certos intervalos de datas, o BCB devolvia `304 Not Modified`
-  com corpo vazio, mesmo com parâmetro anti-cache na URL. O `raise_for_status()` não pega
-  isso, porque 304 não é erro, e o código quebrava no `json()`. A solução foi tratar cada status
-  explicitamente e, no 304, dividir a janela ao meio recursivamente, com limite de profundidade.
-  O caso tem teste próprio. Lição: não confiar que "sem exceção" significa "deu certo".
-- **Um número certo pode sustentar uma conclusão errada.** A primeira versão da pergunta 1
-  comparava o pico do IPCA (2022) com o pico da Selic, que aconteceu em outro ciclo, anos
-  depois. Os números estavam corretos, mas a comparação não fazia sentido. A versão final
-  compara a Selic *no* pico da inflação com o máximo dela nos 12 meses seguintes.
-- **Idempotência precisa de teste, não de promessa.** Escrever "o pipeline é idempotente" é
-  fácil. Por isso cada camada tem um teste que roda a etapa duas vezes e exige `rowcount == 0`
-  na segunda. Sem o `IS DISTINCT FROM`, o UPSERT "funcionaria", mas reescreveria todas as linhas
-  a cada execução.
-- **Testes errados também acontecem.** Em dois casos, a expectativa do teste estava errada
-  (o ponto médio de uma data e a quantidade de chamadas numa recursão), não o código. Entender
-  *por que* o teste falhou antes de "consertar" evitou introduzir um bug.
-- **Agendamento precisa de servidor.** Sem `PREFECT_API_URL`, o Prefect sobe um servidor
-  temporário que executa, mas não agenda. Por isso o compose inclui o `prefect-server`.
+**A API devolvia 304 sem conteúdo.** Para alguns intervalos de datas, o BCB respondia
+`304 Not Modified` com corpo vazio, mesmo numa requisição nova. Como 304 não é erro, o
+`raise_for_status()` não acusava nada e o código quebrava ao ler o JSON. Passei a tratar cada
+status explicitamente e, no caso do 304, a dividir a janela ao meio até a consulta funcionar.
 
-## Possíveis evoluções
+**Tirei uma conclusão errada com números certos.** A primeira versão da pergunta 1 comparava
+o pico do IPCA, em 2022, com o pico da Selic, que foi em outro ciclo, anos depois. Os dois
+números estavam corretos, mas a comparação não fazia sentido. Troquei por "Selic no pico da
+inflação" contra "máximo da Selic nos 12 meses seguintes".
 
-- Incluir séries do IBGE (SIDRA), como desemprego e PIB, reaproveitando bronze e silver.
-- Alertas (e-mail ou Slack) quando o portão de qualidade falhar.
-- CI no GitHub Actions rodando `ruff` e `pytest` contra um Postgres de serviço.
-- Testes de qualidade declarativos (Great Expectations ou dbt tests) se o número de séries crescer.
+**Nem todo teste que falha aponta um bug no código.** Duas vezes o erro estava na expectativa
+que eu escrevi no teste (o ponto médio entre duas datas e o número de chamadas numa recursão).
+Entender a falha antes de mexer no código me poupou de introduzir um bug.
 
-## Fonte dos dados
+**O Prefect só agenda com servidor.** Sem `PREFECT_API_URL` configurado, o Prefect sobe um
+servidor temporário que executa o flow mas não guarda agenda. Por isso o compose tem um
+serviço `prefect-server`.
 
-[Sistema Gerenciador de Séries Temporais (SGS)](https://www3.bcb.gov.br/sgspub/) do Banco Central
-do Brasil. Os dados são públicos. Este projeto não tem vínculo com o BCB.
+## Fonte
+
+[SGS, Banco Central do Brasil](https://www3.bcb.gov.br/sgspub/).
