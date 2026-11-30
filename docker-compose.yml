@@ -1,4 +1,22 @@
-# Fase 1: só o banco. Nas próximas fases entram prefect-server, pipeline e dashboard.
+# Tudo sobe com:  docker compose up -d --build
+#   Dashboard:   http://localhost:8501   (DASHBOARD_PORT no .env)
+#   Prefect UI:  http://localhost:4200   (PREFECT_PORT no .env)
+#   Postgres:    localhost:5434          (DB_PORT no .env; para DBeaver/psql)
+
+# Configuração comum a pipeline e dashboard (mesma imagem, comandos diferentes).
+x-app: &app
+  build: .
+  image: indicadores-br:latest
+  env_file: .env
+  environment:
+    # Dentro da rede do compose o banco é "db:5432", não "localhost:5434".
+    # environment tem prioridade sobre env_file, então isto sobrescreve o .env.
+    DB_HOST: db
+    DB_PORT: "5432"
+    PREFECT_API_URL: http://prefect-server:4200/api
+    PREFECT_LOGGING_EXTRA_LOGGERS: pipeline
+  restart: unless-stopped
+
 services:
   db:
     image: postgres:16-alpine
@@ -15,6 +33,53 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
+  prefect-server:
+    image: prefecthq/prefect:3.9.5-python3.12
+    command: prefect server start --host 0.0.0.0
+    environment:
+      # Endereço que o NAVEGADOR usa para a UI falar com a API.
+      PREFECT_UI_API_URL: http://localhost:${PREFECT_PORT:-4200}/api
+    ports:
+      - "${PREFECT_PORT:-4200}:4200"
+    volumes:
+      - prefect-data:/root/.prefect   # histórico de execuções e agendas sobrevive a restart
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4200/api/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  pipeline:
+    <<: *app
+    # Roda uma vez na subida (para o dashboard já ter dados) e depois fica agendado.
+    # Se a 1ª execução falhar (ex.: API fora), o serviço segue e a agenda tenta de novo.
+    command:
+      - sh
+      - -c
+      - python -m pipeline || echo "Primeira execução falhou; a agenda diária tenta de novo."; exec python -m pipeline --servir
+    depends_on:
+      db:
+        condition: service_healthy
+      prefect-server:
+        condition: service_healthy
+
+  dashboard:
+    <<: *app
+    command: ["streamlit", "run", "dashboard/app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  prefect-data:
